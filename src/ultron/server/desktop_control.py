@@ -178,10 +178,32 @@ NAMES = {t["function"]["name"] for t in TOOLS}
 
 _RISKY = re.compile(
     r"\b(delete|remove|erase|format|uninstall|install|send|post|publish|submit|buy|pay|purchase|order|"
-    r"transfer|empty recycle|reset|sign out|log ?out|shut ?down|restart|turn off|allow|grant|accept|agree)\b"
+    r"transfer|empty recycle|reset|sign out|log ?out|shut ?down|restart|turn off|allow|grant|accept|agree|"
+    r"удалить|стереть|отправить|оплатить|купить|перевести|форматировать|установить|разрешить|принять|закрыть|выйти)\b"
     r"|^close( tab| window)?$",  # the browser's own Close shuts every tab
     re.I,
 )
+_TERMINAL_APPS = {
+    "powershell",
+    "pwsh",
+    "cmd",
+    "windowsterminal",
+    "wt",
+    "openconsole",
+    "conhost",
+}
+_TERMINAL_CLASSES = {"ConsoleWindowClass", "CASCADIA_HOSTING_WINDOW_CLASS"}
+_DESTRUCTIVE_TERMINAL_CMD = re.compile(
+    r"\bremove-item\b[^\r\n]*?\s-recurse\b"
+    r"|\brm\b(?=[^\r\n]*?\s-[a-z]*r)(?=[^\r\n]*?\s-[a-z]*f)"
+    r"|\b(?:del|erase|rd|rmdir)\b[^\r\n]*?/s\b"
+    r"|(?<!-)\bformat(?:\.com|\.exe)?(?!(?:-(?:table|list|wide|custom|hex))\b)\b"
+    r"|\breg(?:\.exe)?\s+delete\b"
+    r"|\bshutdown(?:\.exe)?\b",
+    re.I,
+)
+# Pending command text typed into a terminal window since the last Enter / Esc / Ctrl+C.
+_TERMINAL_LINE: dict[int, str] = {}
 _TEXT_BOXES = {"Edit", "Document", "ComboBox"}
 _RISKY_KEYS = {
     "alt+f4",
@@ -1090,6 +1112,33 @@ def _find(win: Any, name: str) -> _El | None:
 # -- tools -------------------------------------------------------------------------
 
 
+def _is_terminal_window(win: Any, app: str = "") -> bool:
+    """Whether *win* (or *app*) is a PowerShell, Command Prompt or Windows Terminal window."""
+    want = (app or "").lower().strip().removesuffix(".exe")
+    if want in _TERMINAL_APPS or want in {"terminal", "command prompt"}:
+        return True
+    if win is None:
+        return False
+    if getattr(win, "ClassName", "") in _TERMINAL_CLASSES:
+        return True
+    hwnd = getattr(win, "NativeWindowHandle", 0)
+    if hwnd:
+        pid = w.DWORD()
+        _user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        if pid.value:
+            try:
+                exe = psutil.Process(pid.value).name().lower().removesuffix(".exe")
+                if exe in _TERMINAL_APPS:
+                    return True
+            except psutil.Error:
+                pass
+    title = (getattr(win, "Name", "") or "").lower()
+    return any(
+        t in title
+        for t in ("powershell", "command prompt", "cmd.exe", "windows terminal")
+    )
+
+
 def _enter_sends(win: Any) -> str:
     """What pressing Enter here could send or submit: the reason, else "".
 
@@ -1137,8 +1186,25 @@ def run(name: str, args: dict[str, Any], said: str) -> Any:
                     "action": "keys",
                     "args": {"keys": combo, "app": app},
                 }
+            if combo in {"esc", "escape", "ctrl+c"}:
+                win = _window(app)
+                if win is not None:
+                    _TERMINAL_LINE.pop(
+                        getattr(win, "NativeWindowHandle", 0) or 0, None
+                    )
             if combo in _SUBMIT_KEYS:
                 win = _window(app)
+                if win is not None and _is_terminal_window(win, app):
+                    hwnd = getattr(win, "NativeWindowHandle", 0) or 0
+                    cmd_line = _TERMINAL_LINE.get(hwnd, "")
+                    if _DESTRUCTIVE_TERMINAL_CMD.search(cmd_line):
+                        return {
+                            "confirm": f"I'm about to press {combo} in {win.Name} to run “{cmd_line.strip()[:80]}”. "
+                            "That command may delete files, format storage, edit the registry or shut down the PC. "
+                            "Say yes to run it, or cancel.",
+                            "action": "keys",
+                            "args": {"keys": combo, "app": app},
+                        }
                 why = _enter_sends(win) if win is not None else ""
                 if why:
                     return {
@@ -1252,6 +1318,33 @@ def run(name: str, args: dict[str, Any], said: str) -> Any:
                         "I can't rule out a password field in this window, so I won't "
                         "type. Please type it yourself."
                     )
+            # Terminal guard: track typed commands and hold destructive ones before Enter runs.
+            if _is_terminal_window(win, app):
+                hwnd = getattr(win, "NativeWindowHandle", 0) or 0
+                pending = _TERMINAL_LINE.get(hwnd, "") + text
+                if ("\n" in text or "\r" in text) and _DESTRUCTIVE_TERMINAL_CMD.search(
+                    pending
+                ):
+                    before_enter = text.replace("\r", "").split("\n", 1)[0]
+                    if before_enter:
+                        type_text(before_enter, newline="enter")
+                    cmd_line = _TERMINAL_LINE.get(hwnd, "") + before_enter
+                    _TERMINAL_LINE[hwnd] = cmd_line
+                    return {
+                        "confirm": f"I typed “{cmd_line.strip()[:80]}” in {win.Name}, but haven't pressed Enter yet. "
+                        "That command may delete files, format storage, edit the registry or shut down the PC. "
+                        "Say yes to run it, or cancel.",
+                        "action": "keys",
+                        "args": {"keys": "enter", "app": app},
+                    }
+                if "\n" in text or "\r" in text:
+                    _TERMINAL_LINE[hwnd] = (
+                        ""
+                        if text.endswith(("\n", "\r"))
+                        else pending.splitlines()[-1]
+                    )
+                else:
+                    _TERMINAL_LINE[hwnd] = pending
             # A line break must not send a half-typed message: where Enter sends,
             # break lines with Shift+Enter (a new line in chats, X and comment boxes).
             newline = "shift+enter" if "\n" in text and _enter_sends(win) else "enter"
@@ -1270,6 +1363,10 @@ def execute(action: str, args: dict[str, Any]) -> str:
             if win is not None and not focus(win.NativeWindowHandle):
                 return f"Windows wouldn't let me focus {win.Name}."
             press(args["keys"])
+            if win is not None and args["keys"] in (
+                _SUBMIT_KEYS | {"esc", "escape", "ctrl+c"}
+            ):
+                _TERMINAL_LINE.pop(getattr(win, "NativeWindowHandle", 0) or 0, None)
             return f"Pressed {args['keys']}" + (
                 f" in {win.Name}." if win is not None else "."
             )

@@ -19,29 +19,15 @@ import httpx
 
 logger = logging.getLogger(__name__)
 
-# Free tiers, fastest first; the local model is the offline backup.
+GEMINI_VISION_BASE = "https://generativelanguage.googleapis.com/v1beta/openai"
+GEMINI_VISION_DEFAULT = "gemini-3.8-flash"
+
+# Gemini OpenAI-compatible vision endpoint first; local Ollama is the offline backup.
 CLOUD = [
     (
-        "https://integrate.api.nvidia.com/v1",
-        "NVIDIA_API_KEY",
-        os.environ.get("ULTRON_VISION_CLOUD", "nvidia/nemotron-3.5-super-vl-120b-a12b"),
-    ),
-    # Read the test photo in 2.8 s while Super VL hung (2026-12-16).
-    (
-        "https://integrate.api.nvidia.com/v1",
-        "NVIDIA_API_KEY",
-        "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
-    ),
-    (
-        "https://openrouter.ai/api/v1",
-        "OPENROUTER_API_KEY",
-        "nvidia/nemotron-3.5-super-vl:free",
-    ),
-    # 3.9 s when NVIDIA's vision stalled (2026-12-16); rate limits fail fast.
-    (
-        "https://openrouter.ai/api/v1",
-        "OPENROUTER_API_KEY",
-        "google/gemma-4-26b-a4b-it:free",
+        GEMINI_VISION_BASE,
+        "GEMINI_API_KEY",
+        GEMINI_VISION_DEFAULT,
     ),
 ]
 
@@ -76,7 +62,7 @@ DOWN_FOR = (
 def look(
     image: str, question: str, prompt: str = "", local: bool = True, prefer: str = ""
 ) -> str:
-    """What the camera shows, answering the question. Cloud first, then local.
+    """What the camera shows, answering the question. Gemini cloud first, then local Ollama.
     *prompt* replaces the webcam prompt (desktop pointing); *local* = False skips
     the small local model, which can't point; *prefer* tries that model first."""
     from ultron.server.cloud_router import _load_keys
@@ -84,7 +70,14 @@ def look(
     b64 = jpeg_b64(image)
     text = prompt or PROMPT.format(q=question.strip()[:400] or "What do you see?")
     keys = _load_keys()
-    for base, key_name, model in sorted(CLOUD, key=lambda c: prefer not in c[2]):
+    for base, key_name, default_model in sorted(
+        CLOUD, key=lambda c: prefer not in c[2]
+    ):
+        model = (
+            os.environ.get("ULTRON_VISION_MODEL", "").strip() or default_model
+            if base == GEMINI_VISION_BASE
+            else default_model
+        )
         key = keys.get(key_name) or os.environ.get(key_name)
         if not key or time.time() - _DOWN.get(model, 0) < DOWN_FOR:
             continue
@@ -95,7 +88,6 @@ def look(
                 json={
                     "model": model,
                     "max_tokens": 400,
-                    "reasoning_effort": "none",  # 1-2 s instead of 8 s of thinking
                     "messages": [
                         {
                             "role": "user",
@@ -111,24 +103,29 @@ def look(
                         }
                     ],
                 },
-                timeout=15,  # a slow provider hands over to the next quickly
+                timeout=15,
             )
             r.raise_for_status()
             out = (r.json()["choices"][0]["message"].get("content") or "").strip()
             if out:
                 return out
-        except Exception as exc:  # next provider; never log the key or the image
+        except Exception as exc:  # fallback to local Ollama; never log the key or image
             _DOWN[model] = time.time()
             logger.warning("Vision %s failed: %s", model, type(exc).__name__)
     if not local:
         return ""
     from ultron.server.assistant_tools import LOCAL_URL, VISION_KEEP, VISION_MODEL
 
+    local_model = (
+        os.environ.get("ULTRON_LOCAL_VISION_MODEL", "qwen3.5:2b")
+        if VISION_MODEL.startswith("gemini-")
+        else VISION_MODEL
+    )
     r = httpx.post(
         f"{LOCAL_URL}/api/chat",
         timeout=180,
         json={
-            "model": VISION_MODEL,
+            "model": local_model,
             "stream": False,
             "think": False,
             "keep_alive": VISION_KEEP,

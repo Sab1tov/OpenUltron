@@ -49,21 +49,23 @@ _CHECK_COMMANDS = {
     "optimize",
 }
 
-# Environment opt-outs (any truthy value disables the check):
-# - ``OPENJARVIS_NO_UPDATE_CHECK=1`` — project-specific
-# - ``CI=true`` — set by every major CI provider, suppresses by default
+# Network update checks to PyPI are disabled by default for privacy.
+# Set OPENJARVIS_ENABLE_UPDATE_CHECK=1 (and leave OPENJARVIS_NO_UPDATE_CHECK unset)
+# to opt in explicitly.
 _OPT_OUT_ENV_VARS = ("OPENJARVIS_NO_UPDATE_CHECK",)
+_OPT_IN_ENV_VAR = "OPENJARVIS_ENABLE_UPDATE_CHECK"
 
 
 def _check_disabled() -> bool:
-    """Return True when the user has opted out of update checks."""
+    """Return True unless the user has explicitly opted in to PyPI update checks."""
     for name in _OPT_OUT_ENV_VARS:
         raw = os.environ.get(name, "")
         if raw and raw.strip().lower() not in ("", "0", "false", "no", "off"):
             return True
-    # CI defaults to skipping. Users in CI can override with
-    # ``OPENJARVIS_NO_UPDATE_CHECK=0`` if they want the nudge anyway.
     if os.environ.get("CI", "").strip().lower() in ("1", "true", "yes", "on"):
+        return True
+    opt_in = os.environ.get(_OPT_IN_ENV_VAR, "").strip().lower()
+    if opt_in not in ("1", "true", "yes", "on"):
         return True
     return _config_disabled()
 
@@ -95,7 +97,7 @@ def _config_disabled() -> bool:
     except tomllib.TOMLDecodeError as exc:
         logger.debug("config malformed at %s: %s — treating as opt-out", path, exc)
         return True
-    return not config.get("updates", {}).get("auto_update", True)
+    return not config.get("updates", {}).get("auto_update", False)
 
 
 def check_for_updates(command_name: str) -> None:
